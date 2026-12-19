@@ -1,0 +1,87 @@
+[project]
+name = "sipai"
+version = "0.1.0"
+description = "A small asyncio SIP stack for connecting phone calls to AI agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Gustavo Garcia" }]
+keywords = ["sip", "rtp", "voip", "telephony", "asyncio", "aiortc", "ai", "voice-agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: Telephony",
+    "Typing :: Typed",
+]
+dependencies = [
+    "aiortc>=1.9",
+    "pyee>=11",
+]
+
+[project.urls]
+Homepage = "https://github.com/ggarber/sipai"
+Repository = "https://github.com/ggarber/sipai"
+Issues = "https://github.com/ggarber/sipai/issues"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13",
+    "numpy>=1.26",
+    "pre-commit>=4",
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "UP",       # pyupgrade
+    "B",        # bugbear
+    "SIM",      # simplify
+    "ASYNC",    # async pitfalls
+    "N",        # naming
+    "RUF",      # ruff-specific
+    "D",        # docstrings: keep the public API documented
+]
+ignore = ["ASYNC109"]  # explicit timeout arguments are part of the public API
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+"examples/**" = ["D103"]
+
+[tool.mypy]
+strict = true
+files = ["src", "examples"]
+
+[[tool.mypy.overrides]]
+module = ["aiortc.*", "av.*", "pyee.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = ["integration: end-to-end calls over loopback with real sockets and audio"]
+
+[tool.coverage.run]
+source = ["sipai"]
