@@ -33,12 +33,18 @@ REASONS = {
     404: "Not Found",
     480: "Temporarily Unavailable",
     481: "Call/Transaction Does Not Exist",
+    405: "Method Not Allowed",
+    406: "Not Acceptable",
+    415: "Unsupported Media Type",
+    416: "Unsupported URI Scheme",
+    420: "Bad Extension",
     486: "Busy Here",
     487: "Request Terminated",
     488: "Not Acceptable Here",
     500: "Server Internal Error",
     501: "Not Implemented",
     503: "Service Unavailable",
+    505: "Version Not Supported",
     603: "Decline",
 }
 
@@ -65,6 +71,27 @@ class SIPError(Exception):
         self.status = status
         self.reason = reason or REASONS.get(status, "Error")
         super().__init__(f"{status} {self.reason}")
+
+
+class FramingError(ValueError):
+    """A message whose length cannot be determined, so the rest of the stream cannot be read.
+
+    Attributes:
+        message: The message headers, if they could be parsed, so a request can still be answered.
+    """
+
+    def __init__(self, reason: str, message: SIPMessage | None = None) -> None:
+        """Create the error.
+
+        Args:
+            reason: What is wrong.
+            message: The parsed headers, without the body.
+        """
+        super().__init__(reason)
+        self.message = message
+
+
+_REQUEST_LINE = re.compile(r"(\S+)\s+(.*?)\s+SIP/(\d+\.\d+)\s*")
 
 
 def _canonical(name: str) -> str:
@@ -133,12 +160,14 @@ class SIPMessage:
         if not lines:
             raise ValueError("empty message")
         start_line = lines[0].strip()
-        headers: list[tuple[str, str]] = []
+        unfolded: list[str] = []
         for line in lines[1:]:
-            if line[:1] in (" ", "\t") and headers:
-                name, value = headers[-1]
-                headers[-1] = (name, f"{value} {line.strip()}")
-                continue
+            if line[:1] in (" ", "\t") and unfolded:
+                unfolded[-1] = f"{unfolded[-1].rstrip()} {line.strip()}"
+            else:
+                unfolded.append(line)
+        headers: list[tuple[str, str]] = []
+        for line in unfolded:
             name, colon, value = line.partition(":")
             if not colon:
                 raise ValueError(f"malformed header line: {line!r}")
@@ -154,19 +183,28 @@ class SIPMessage:
 
     @property
     def is_request(self) -> bool:
-        """Whether this is a request (not a response)."""
-        return not self.start_line.startswith(SIP_VERSION) and self.start_line.endswith(SIP_VERSION)
+        """Whether this is a request (not a response), of any SIP version."""
+        return not self.start_line.startswith("SIP/") and _REQUEST_LINE.fullmatch(self.start_line) is not None
 
     @property
     def method(self) -> str | None:
         """The request method, or ``None`` for a response."""
-        return self.start_line.split(" ", 1)[0] if self.is_request else None
+        match = _REQUEST_LINE.fullmatch(self.start_line)
+        return match.group(1) if match and self.is_request else None
 
     @property
     def uri(self) -> str | None:
-        """The Request-URI, or ``None`` for a response."""
-        parts = self.start_line.split()
-        return parts[1] if self.is_request and len(parts) == 3 else None
+        """The Request-URI, or ``None`` for a response or a Request-URI that contains whitespace."""
+        match = _REQUEST_LINE.fullmatch(self.start_line)
+        if not match or not self.is_request or re.search(r"\s", match.group(2)):
+            return None
+        return match.group(2)
+
+    @property
+    def version(self) -> str | None:
+        """The SIP version of a request, such as ``2.0``, or ``None`` for a response."""
+        match = _REQUEST_LINE.fullmatch(self.start_line)
+        return match.group(3) if match and self.is_request else None
 
     @property
     def status_code(self) -> int | None:
@@ -243,7 +281,9 @@ async def read_message(reader: asyncio.StreamReader) -> SIPMessage | None:
         The message, or ``None`` if the peer closed the connection.
 
     Raises:
-        ValueError: The message is malformed or larger than :data:`MAX_MESSAGE_SIZE`.
+        FramingError: The headers are too large, or Content-Length is invalid or larger than
+            :data:`MAX_MESSAGE_SIZE`. The stream cannot be read any further.
+        ValueError: The message is malformed. The next message can still be read.
     """
     while True:
         try:
@@ -251,18 +291,27 @@ async def read_message(reader: asyncio.StreamReader) -> SIPMessage | None:
         except asyncio.IncompleteReadError:
             return None
         except asyncio.LimitOverrunError as e:
-            raise ValueError("SIP headers too large") from e
+            raise FramingError("SIP headers too large") from e
         if head.strip():
             break
-    match = re.search(rb"^(?:content-length|l)[ \t]*:[ \t]*(\d+)", head, re.IGNORECASE | re.MULTILINE)
-    length = int(match.group(1)) if match else 0
+    values = re.findall(rb"^(?:content-length|l)[ \t]*:[ \t]*([^\r\n]*?)[ \t]*\r?$", head, re.IGNORECASE | re.MULTILINE)
+    if len(set(values)) > 1 or (values and not values[0].isdigit()):
+        raise FramingError(f"invalid Content-Length: {values!r}", _parse_head(head))
+    length = int(values[0]) if values else 0
     if length > MAX_MESSAGE_SIZE:
-        raise ValueError(f"SIP body too large: {length} bytes")
+        raise FramingError(f"SIP body too large: {length} bytes", _parse_head(head))
     try:
         body = await reader.readexactly(length) if length else b""
     except asyncio.IncompleteReadError:
         return None
     return SIPMessage.parse(head + body)
+
+
+def _parse_head(head: bytes) -> SIPMessage | None:
+    try:
+        return SIPMessage.parse(head)
+    except ValueError:
+        return None
 
 
 def extract_uri(value: str) -> str:
@@ -278,7 +327,7 @@ def extract_uri(value: str) -> str:
 def get_tag(value: str) -> str | None:
     """Return the ``tag`` parameter of a From or To header value."""
     params = value.rsplit(">", 1)[-1]
-    match = re.search(r";\s*tag=([^;\s]+)", params, re.IGNORECASE)
+    match = re.search(r";\s*tag\s*=\s*([^;\s]+)", params, re.IGNORECASE)
     return match.group(1) if match else None
 
 

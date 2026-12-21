@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from sipai.message import SIPMessage, add_tag, extract_uri, get_tag, read_message
+from sipai.message import FramingError, SIPMessage, add_tag, extract_uri, get_tag, read_message
 
 INVITE = (
     b"INVITE sip:agent@example.com SIP/2.0\r\n"
@@ -66,3 +66,24 @@ def test_tags_and_uris():
     assert get_tag(tagged) == "xyz"
     assert add_tag(tagged, "other") == tagged
     assert get_tag("<sip:bob@example.com;tag=fake>") is None
+
+
+def test_folded_via_is_unfolded_before_splitting():
+    msg = SIPMessage.parse(b"OPTIONS sip:a SIP/2.0\r\nVia: SIP/2.0/TCP a;branch=1 ,\r\n SIP/2.0/TCP b\r\n\r\n")
+    assert msg.get_all("Via") == ["SIP/2.0/TCP a;branch=1", "SIP/2.0/TCP b"]
+
+
+def test_request_line_version_and_malformed_uri():
+    msg = SIPMessage("OPTIONS  sip:a@b  SIP/7.0")
+    assert (msg.is_request, msg.method, msg.uri, msg.version) == (True, "OPTIONS", "sip:a@b", "7.0")
+    assert SIPMessage("INVITE sip:a@b; lr SIP/2.0").uri is None  # whitespace inside the Request-URI
+
+
+@pytest.mark.parametrize("lengths", [[b"-1"], [b"five"], [b"3", b"4"]])
+async def test_read_message_rejects_bad_content_length(lengths):
+    reader = asyncio.StreamReader()
+    headers = b"".join(b"Content-Length: " + value + b"\r\n" for value in lengths)
+    reader.feed_data(b"OPTIONS sip:a SIP/2.0\r\nCall-ID: x\r\n" + headers + b"\r\nbody")
+    with pytest.raises(FramingError) as error:
+        await read_message(reader)
+    assert error.value.message is not None and error.value.message.call_id == "x"

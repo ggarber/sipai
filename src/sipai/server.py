@@ -11,16 +11,19 @@ import asyncio
 import contextlib
 import enum
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 from sipai.message import (
+    FramingError,
     SIPError,
     SIPMessage,
     add_tag,
     extract_uri,
+    get_tag,
     new_branch,
     new_tag,
     read_message,
@@ -32,6 +35,88 @@ logger = logging.getLogger(__name__)
 wire_logger = logging.getLogger("sipai.wire")
 
 ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS"
+#: Methods sipai knows but does not handle: answered with 405 instead of 501.
+UNSUPPORTED_METHODS = {"REGISTER", "SUBSCRIBE", "NOTIFY", "REFER", "MESSAGE", "INFO", "PRACK", "UPDATE", "PUBLISH"}
+#: Option tags accepted in Require. Both need nothing from this server: without Session-Expires in the 2xx
+#: a session does not expire, and refreshing re-INVITEs are answered anyway (RFC 4028); and the server sends
+#: no provisional responses other than 100, so none has to be sent reliably (RFC 3262).
+SUPPORTED_OPTIONS = {"timer", "100rel"}
+URI_SCHEMES = {"sip", "sips", "tel"}
+SINGLE_HEADERS = ("From", "To", "Call-ID", "CSeq", "Max-Forwards")
+
+_TOKEN = r"[\w!%'*+\-.`~]+"
+_VIA = re.compile(
+    rf"SIP\s*/\s*2\.0\s*/\s*{_TOKEN}\s+(?:\[[0-9A-Fa-f:.]+\]|[\w\-.]+)(?:\s*:\s*\d+)?"
+    rf"(?:\s*;\s*{_TOKEN}(?:\s*=\s*(?:\"[^\"]*\"|[^\s;,\"]+))?)*"
+)
+_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*):")
+
+
+def _valid_address(value: str) -> bool:
+    """Whether a From or To value has balanced quotes and at most one ``<...>``."""
+    quoted = escaped = False
+    outside = ""
+    for char in value:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        else:
+            outside += char
+    opening, closing = outside.count("<"), outside.count(">")
+    return not quoted and opening == closing <= 1 and (not opening or outside.index("<") < outside.index(">"))
+
+
+def _check_request(request: SIPMessage) -> SIPError | None:
+    """Return the error to answer a request with, or ``None`` if the server can handle it."""
+    if request.version != "2.0":
+        return SIPError(505)
+    for name in ("From", "To", "Call-ID", "CSeq"):
+        if not request.get(name):
+            return SIPError(400, f"Missing {name}")
+    for name in SINGLE_HEADERS:
+        if len(request.get_all(name)) > 1:
+            return SIPError(400, f"Multiple {name} Values")
+    uri = request.uri
+    scheme = _SCHEME.match(uri or "")
+    if uri is None or scheme is None or re.search(r"[<>\"]", uri):
+        return SIPError(400, "Malformed Request-URI")
+    cseq = re.fullmatch(r"(\d+)\s+(\S+)", request.get("CSeq") or "")
+    if cseq is None or int(cseq.group(1)) >= 2**32:
+        return SIPError(400, "Malformed CSeq")
+    if not all(_VIA.fullmatch(via) for via in request.get_all("Via")):
+        return SIPError(400, "Malformed Via")
+    for name in ("From", "To"):
+        if not _valid_address(request.get(name) or ""):
+            return SIPError(400, f"Malformed {name}")
+    method = request.method or ""
+    if method not in ALLOW.split(", "):
+        return SIPError(405) if method in UNSUPPORTED_METHODS else SIPError(501)
+    if cseq.group(2) != method:
+        return SIPError(400, "CSeq Method Mismatch")
+    if scheme.group(1).lower() not in URI_SCHEMES:
+        return SIPError(416)
+    return None
+
+
+def _unsupported_options(request: SIPMessage) -> list[str]:
+    """Return the option tags in Require that the server does not support."""
+    tags = [tag.strip() for value in request.get_all("Require") for tag in value.split(",")]
+    return [tag for tag in tags if tag and tag.lower() not in SUPPORTED_OPTIONS]
+
+
+def _accepts_sdp(request: SIPMessage) -> bool:
+    """Whether the Accept header, if any, allows an SDP body in the response."""
+    values = request.get_all("Accept")
+    if not values:
+        return True
+    types = {t.split(";", 1)[0].strip().lower() for value in values for t in value.split(",")}
+    return bool(types & {"application/sdp", "application/*", "*/*"})
 
 
 class CallState(enum.Enum):
@@ -231,9 +316,16 @@ class SIPServer:
             while True:
                 try:
                     message = await read_message(reader)
-                except ValueError as e:
+                except FramingError as e:
+                    # The stream cannot be read any further: answer the request if possible, then close.
                     logger.warning("Dropping SIP connection from %s: %s", addr, e)
+                    request = e.message
+                    if request is not None and request.is_request and request.method != "ACK" and request.get("Via"):
+                        await self._send(writer, self._response(request, 400))
                     break
+                except ValueError as e:
+                    logger.warning("Ignoring malformed SIP message from %s: %s", addr, e)
+                    continue
                 if message is None:
                     break
                 wire_logger.debug("<<< %s\n%s", addr, message)
@@ -255,26 +347,27 @@ class SIPServer:
     async def _handle_request(
         self, request: SIPMessage, writer: asyncio.StreamWriter, addr: tuple[str, int] | None
     ) -> None:
-        if not all(request.get(h) for h in ("Via", "From", "To", "Call-ID", "CSeq")):
-            if request.method != "ACK" and request.get("Via"):
-                await self._send(writer, self._response(request, 400, "Missing Mandatory Header"))
-            return
+        method = request.method or ""
+        if method == "ACK" or not request.get("Via"):
+            return  # No response is ever sent to an ACK, and without Via there is nowhere to send one.
         handlers = {
             "INVITE": self._on_invite_request,
             "CANCEL": self._on_cancel_request,
             "BYE": self._on_bye_request,
         }
-        method = request.method or ""
-        if method == "ACK":
-            return
         try:
-            if method in handlers:
+            error = _check_request(request)
+            if error is not None:
+                headers = [("Allow", ALLOW)] if error.status in (405, 501) else []
+                await self._send(writer, self._response(request, error.status, error.reason, headers=headers))
+            elif method != "CANCEL" and (unsupported := _unsupported_options(request)):
+                headers = [("Unsupported", ", ".join(unsupported))]
+                await self._send(writer, self._response(request, 420, headers=headers))
+            elif method in handlers:
                 await handlers[method](request, writer, addr)
-            elif method == "OPTIONS":
+            else:
                 headers = [("Allow", ALLOW), ("Accept", "application/sdp")]
                 await self._send(writer, self._response(request, 200, headers=headers))
-            else:
-                await self._send(writer, self._response(request, 501, headers=[("Allow", ALLOW)]))
         except Exception:
             logger.exception("Error handling SIP %s", method)
 
@@ -283,11 +376,23 @@ class SIPServer:
     ) -> None:
         call_id = request.call_id or ""
         existing = self.calls.get(call_id)
-        if existing is not None:
-            if existing.state is CallState.ANSWERED and existing.answer:
+        to_tag = get_tag(request.get("To", "") or "")
+        if to_tag is not None:
+            if existing is None or to_tag != existing.local_tag or existing.state is not CallState.ANSWERED:
+                await self._send(writer, self._response(request, 481))
+            else:
                 # Re-INVITE (session refresh, hold...): keep the current media session.
                 await self._send(writer, self._answer_response(request, existing))
+            return
+        if existing is not None:
             return  # Retransmission of an INVITE still being answered.
+        content_type = (request.get("Content-Type") or "application/sdp").split(";", 1)[0].strip().lower()
+        if request.body and content_type != "application/sdp":
+            await self._send(writer, self._response(request, 415, headers=[("Accept", "application/sdp")]))
+            return
+        if not _accepts_sdp(request):
+            await self._send(writer, self._response(request, 406))
+            return
         if not request.body:
             await self._send(writer, self._response(request, 488, "SDP Offer Required"))
             return
@@ -387,14 +492,13 @@ class SIPServer:
         headers: list[tuple[str, str]] | None = None,
         body: bytes = b"",
     ) -> SIPMessage:
-        to = request.get("To", "") or ""
         response_headers = [("Via", via) for via in request.get_all("Via")]
-        response_headers += [
-            ("From", request.get("From", "") or ""),
-            ("To", add_tag(to, to_tag) if to_tag else to),
-            ("Call-ID", request.call_id or ""),
-            ("CSeq", request.get("CSeq", "") or ""),
-        ]
+        for name in ("From", "To", "Call-ID", "CSeq"):
+            value = request.get(name)
+            if value is not None:
+                if name == "To" and status > 100:
+                    value = add_tag(value, to_tag or new_tag())  # RFC 3261 section 8.2.6.2.
+                response_headers.append((name, value))
         response_headers += headers or []
         response_headers.append(("Server", self.user_agent))
         return SIPMessage.response(status, reason, response_headers, body)

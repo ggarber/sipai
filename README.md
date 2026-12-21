@@ -30,6 +30,9 @@ sessions and phone calls.
   behind NAT work, and ignores comfort noise and DTMF packets.
 - **aiortc-compatible media**: `RTPPeerConnection` provides `setRemoteDescription`, `createAnswer`,
   `addTrack`, and the `track` and `connectionstatechange` events.
+- **Robust parsing**: passes the [RFC 4475](https://www.rfc-editor.org/rfc/rfc4475) SIP torture tests, and
+  answers malformed or unsupported requests with the status RFC 3261 calls for (400, 405, 415, 416, 420,
+  481, 501, 505...). Interoperability is checked against [SIPp](https://sipp.sourceforge.net).
 - **Configurable**: RTP port ranges for firewalls, an advertised public address for NAT, and
   `sipai.wire` logging of every SIP message.
 - **Typed and documented**: full type hints (`py.typed`), checked with mypy `--strict`, and docstrings
@@ -141,6 +144,25 @@ uv run pytest --cov --cov-report=term-missing  # with coverage
 
 Async tests are plain `async def test_...` functions (pytest-asyncio runs in `auto` mode). Name test files
 `test_<module>.py` after the module they cover.
+
+### Conformance tests
+
+Two standard SIP test suites run against sipai:
+
+- **RFC 4475 torture tests** ([tests/rfc4475/](tests/rfc4475/)): the 49 test messages from
+  [RFC 4475](https://www.rfc-editor.org/rfc/rfc4475), sent to a `SIPServer` over TCP. They run with the rest of the
+  pytest suite: `uv run pytest tests/test_rfc4475.py`.
+- **SIPp** ([tests/sipp/](tests/sipp/)): [SIPp](https://sipp.sourceforge.net) places 20 calls (10 at once) to the
+  echo server, runs a re-INVITE and an error-response scenario against it, and answers a call from the example
+  client. Run it with:
+
+  ```bash
+  tests/sipp/run.sh
+  ```
+
+  It uses `sipp` if installed (`apt install sip-tester` or `brew install sipp`), and otherwise builds a SIPp image
+  from [tests/sipp/Dockerfile](tests/sipp/Dockerfile) and runs it in Docker. Set `SIPP_SERVER_PORT` and
+  `SIPP_UAS_PORT` to change the ports it uses (15060 and 15070).
 
 ### Linting
 

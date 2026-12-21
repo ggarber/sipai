@@ -13,6 +13,7 @@ import logging
 from collections.abc import Iterable
 
 from sipai.message import (
+    FramingError,
     SIPError,
     SIPMessage,
     extract_uri,
@@ -219,9 +220,12 @@ class SIPClient:
         while True:
             try:
                 message = await read_message(self._reader)
-            except (ValueError, ConnectionError) as e:
+            except (FramingError, ConnectionError) as e:
                 logger.warning("SIP connection error: %s", e)
                 message = None
+            except ValueError as e:
+                logger.warning("Ignoring malformed SIP message: %s", e)
+                continue
             if message is None:
                 self.hung_up.set()
                 return

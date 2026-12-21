@@ -138,11 +138,11 @@ async def test_options_and_unknown_methods():
     base = "Via: SIP/2.0/TCP 127.0.0.1;branch=z9hG4bKx\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:c@d>\r\nCall-ID: x\r\n"
     writer.write(f"OPTIONS sip:c@d SIP/2.0\r\n{base}CSeq: 1 OPTIONS\r\n\r\n".encode())
     writer.write(f"INFO sip:c@d SIP/2.0\r\n{base}CSeq: 2 INFO\r\n\r\n".encode())
+    writer.write(f"FOO sip:c@d SIP/2.0\r\n{base}CSeq: 3 FOO\r\n\r\n".encode())
     from sipai.message import read_message
 
-    first = await read_message(reader)
-    second = await read_message(reader)
-    statuses = sorted(m.status_code for m in (first, second) if m)
-    assert statuses == [200, 501]
+    responses = [await read_message(reader) for _ in range(3)]
+    statuses = sorted(m.status_code for m in responses if m)
+    assert statuses == [200, 405, 501]  # known but unsupported methods get 405, unknown ones 501
     writer.close()
     await server.stop()
